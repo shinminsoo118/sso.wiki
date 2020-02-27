@@ -699,7 +699,7 @@ SSO 서버로부터 로그아웃 요청이 들어오면 AuthService의 logout()�
 2. 접근 토큰정합성 체크
 3. 조회된 사용자에 대한 접근 토큰정보 삭제
 
-
+https://github.com/nextreesoft/oauth/tree/master/code
 
 
 
