@@ -536,8 +536,168 @@ public class SsoController {
 ```
 접근 토큰을 발급받은 클라이언트의 사용자 정보 조회를 처리하는 userInfo() 메소드는 SsoService의 getAccessToken()메소드를 호출하여 AccessToken객체를 조회한 후 그 결과를 UserInfoResponse 객체에 설정하여 리턴합니다. <br />
 
+### 2.2 클라이언트 시스템구축
+클라이언트 시스템에서 SSO 환경을 구축하기 위해 구현해야 할 항목들은 아래와 같습니다.
+- SSO요청시 SSO서버의 인가(Authorization) Endpoint로 리다이렉트 하기 위한 웹 요청처리
+- SSO 서버의 클라이언트 인가 처리 후 인가 코드값을 포함하는 리다이렉트 웹 요청처리
+- 사용자의 로그아웃 웹 요청처리
+- SSO 서버의 로그아웃 웹 요청처리
 
+#### 2.2.1 클라이언트 인가 Endpoint로 리다이렉트하기 위한 웹 요청처리
+```java
+@RequestMapping(value="/sso", method=RequestMethod.GET)
+public String sso(HttpServletRequest request) {
+  //
+  String state = UUID.randomUUID().toString();
+  request.getSession().setAttribute("oauthState", state);
 
+  StringBuilder builder = new StringBuilder();
+  builder.append("redirect:");
+  builder.append("http://localhost:8080/oauth/authorize");
+  builder.append("?response_type=code");
+  builder.append("&client_id=");
+  builder.append(getOAuthClientId());
+  builder.append("&redirect_uri=");
+  builder.append(getOAuthRedirectUri());
+  builder.append("&scope=");
+  builder.append("read");
+  builder.append("&state=");
+  builder.append(state);
+
+  return builder.toString();
+}
+```
+SSO 서버로 리다이렉트하기 전 상태(state)값을 랜덤하게 생성한 후 세션에 'oauthState'를 키 값으로 이를 저장합니다.<br />
+id, redirect, scope, state 파라미터들을 설정한 리다이렉트 URI를 구성한 후 리턴합니다.
+```java
+
+@RequestMapping(value="/oauthCallback", method=RequestMethod.GET)
+public String oauthCallback(@RequestParam(name="code") String code,
+    @RequestParam(name="state") String state,
+    HttpServletRequest request, ModelMap map) {
+  //
+  String oauthState = (String)request.getSession().getAttribute("oauthState");
+  request.getSession().removeAttribute("oauthState");
+
+  TokenRequestResult tokenRequestResult = null;
+  if (oauthState == null || oauthState.equals(state) == false) {
+    //
+    tokenRequestResult = new TokenRequestResult();
+    tokenRequestResult.setError("not matched state");
+  }
+  else {
+    tokenRequestResult = oauthService.requestAccessTokenToAuthServer(code, request);
+  }
+
+  if (tokenRequestResult.getError() == null) {
+    return "redirect:/me";
+  }
+  else {
+    map.put("result", tokenRequestResult);
+    return "authResult";
+  }
+}
+```
+SSO 서버로부터 리다이렉트된 이 요청은 code값과 state값이 파라미터로 넘어옵니다.먼저, 세션에 저장한 oauthState값과 SSO 서버로부터 넘어온 state값이 동일한지 체크합니다. 동일한 경우에만 code값과 request값을 인자로 AuthService의 requestAccessTokenAuthServer()메소드를 호출합니다.
+```java
+
+public TokenRequestResult requestAccessTokenToAuthServer(String code,
+    HttpServletRequest request) {
+  //
+  TokenRequestResult tokenRequestResult = requestAccessTokenToAuthServer(code);
+
+  if (tokenRequestResult.getError() != null) {
+    return tokenRequestResult;
+  }
+
+  UserInfoResponse userInfoResponse =
+  requestUserInfoToAuthServer(tokenRequestResult.getAccessToken());
+  if (userInfoResponse.getResult() == false) {
+    //
+    tokenRequestResult.getError(userInfoResponse.getMessage());
+    return tokenRequestResult;
+}
+
+  User user = userService.getUser(userInfoResponse.getUserName());
+  request.getSession().setAttribute("user", user);
+
+  userService.updateTokenId(user.getUserName(),
+  extractTokenId(tokenRequestResult.getAccessToken()));
+
+  return tokenRequestResult;
+}
+```
+AuthService의 requestAccessTokenToAuthServer() 메소드에서는 아래 과정으로 요청을 처리합니다.
+1. code값을 인자로 requestAccessTokenToAuthServer() 메소드를 호출하여 SSO 서버의 토큰 Endpoint로 요청을 전송하고 그 결과를 TokenRequestResult 객체로 받아옵니다.
+2. 위 요청에 오류가 있는 경우 TokenRequestResult 객체를 바로 반환합니다.
+3. SSO 서버의 토큰 Endpoint에서 발급받은 접근 토큰을 인자로 requestUserInfoToAuthServer() 메소드를 호출하여 사용자 정보(User info) Endpoint로 요청을 전송하고 그 결과를 UserInfoResponse 객체로 받아옵니다.
+4. 위 요청에 오류가 있는경우 TokenRequestResult 객체에 에러 메시지를 설정한 후 이를 바로 반환합니다.
+5. UserService의 getUser() 메소드를 호출하여 User객체를 얻어온 후 세션에 이를 저장합니다.
+6. 발급 받은 접근 토큰 값을 MD5해쉬한 후 UserService의 updateTokenId 메소드를 호출하여 데이터베이스에 저장합니다.
+
+SSO 서버의 토큰, 사용자 정보 Endpoint로 요청을 전송하고 그 결과를 얻어오는 requestAccessTokenToAuthServer(),requestUserInfoToAuthServer() 메소드의 내용은 아래와 같습니다.
+
+```java
+private TokenRequestResult requestAccessTokenToAuthServer(String code) {
+  //
+  String reqUrl = "http://localhost:8080/oauth/token";
+  String authorizationHeader = getAuthorizationRequestHeader();
+
+  Map<String, String> paramMap = new HashMap<>();
+  paramMap.put("grant_type", "authorization_code");
+  paramMap.put("redirect_uri", getOAuthRedirectUri());
+  paramMap.put("code", code);
+
+  HttpPost post = buildHttpPost(reqUrl, paramMap, authorizationHeader);
+
+TokenRequestResult result = executePostAndParseResult(post, TokenRequestResult.class);
+
+  return result;
+}
+
+private User requestUserInfoToAuthServer(String token) {
+  //
+  String reqUrl = "http://localhost:8080/userInfo";
+  String authorizationHeader = null;
+
+  Map<String, String> paramMap = new HashMap<>();
+  paramMap.put("token", token);
+  paramMap.put("clientId", getOAuthClientId());
+
+  HttpPost post = buildHttpPost(reqUrl, paramMap, authorizationHeader);
+
+  User result = executePostAndParseResult(post, User.class);
+
+  return result;
+}
+```
+두 메소드의 정의에서 주목할 부분은 토큰 Endpoint요청시 클라이언트 인증을 위한 Authorization헤더를 설정했다는 것입니다.
+
+#### 2.2.3 사용자의 로그아웃 웹 요청처리
+사용자로부터 로그아웃 요청이 들어오면 클라이언트 아이디를 파라미터로 설정하여 SSO 서버의 로그아웃 Endpoint로 리다이렉트 합니다.
+```java
+@RequestMapping(value="/logout", method=RequestMethod.GET)
+public String logout() {
+  //
+  return "redirect:http://localhost:8080/userLogout?clientId=" + getOAuthClientId();
+}
+```
+#### 2.2.4 SSO 서버의 로그아웃 웹 요청처리
+```java
+@RequestMapping(value="/logout", method=RequestMethod.POST)
+@ResponseBody
+public Response logoutFromAuthServer(
+    @RequestParam(name="tokenId") String tokenId,
+    @RequestParam(name="userName") String userName) {
+  //
+  Response response = oauthService.logout(tokenId, userName);
+  return response;
+}
+```
+SSO 서버로부터 로그아웃 요청이 들어오면 AuthService의 logout()메소드를 호출하여 다음과 같은 작업을 진행합니다.
+1. 사용자정보 조회
+2. 접근 토큰정합성 체크
+3. 조회된 사용자에 대한 접근 토큰정보 삭제
 
 
 
