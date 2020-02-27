@@ -326,6 +326,219 @@ insert into oauth_client_details (client_id, client_secret,
     2592000, null,
     'true', 'http://localhost:18040/logout', 'http://localhost:18040/me');
 ```
+### 2.1.8 엔티티 클래스
+데이터베이스에 저장되어 있는 클라이언트 및 접근 토큰 정보를 조회하기 JPA를 사용하였고 이 때 사용하는 엔티티 클래스들을 아래와 같이 정의하였습니다.
+```java
+@Entity
+@Table(name="oauth_client_details")
+public class Client {
+  //
+  @Id
+  @Column(name="client_id")
+  private String clientId;
+
+  @Column(name="web_server_redirect_uri")
+  private String redirectUri;
+
+  @Column(name="logout_uri")
+  private String logoutUri;
+
+  @Column(name="base_uri")
+private String baseUri;
+
+// getter/setter
+}
+```
+```java
+
+@Entity
+@Table(name="oauth_access_token")
+public class AccessToken {
+  //
+  @Id
+  private String tokenId;
+
+  private String token;
+
+  @Column(name="user_name")
+  private String userName;
+
+  @Column(name="authentication_id")
+  private String authenticationId;
+
+  @Column(name="client_id")
+  private String clientId;
+
+  private String authentication;
+
+  // getter /setter
+}
+```
+###  2.1.9 데이터베이스 처리를 위한 JPA리파지토리
+Client, AccessToken 엔티티들의 처리를 위해 스프링에서 제공하는 CrudRepository를 사용하는 인터페이스들을 정의하였습니다.
+
+```java
+public interface ClientRepository extends CrudRepository<Client, String> {
+  //
+}
+
+public interface AccessTokenRepository extends CrudRepository<AccessToken, String> {
+  //
+  AccessToken findByTokenIdAndClientId(String tokenId, String clientId);
+
+  int deleteByUserName(String userName);
+
+  List<AccessToken> findByUserName(String userName);
+}
+```
+### 2.1.10 서비스 인터페이스 및 서비스 구현클래스
+접근 토큰값과 클라이언트 아이디로 AccessToken을 조회하는 메소드와 클라이언트 아이디와 사용자 이름으로 로그아웃을 처리하는 메소드를 정의하는 서비스 인터페이스를 작성하였습니다.
+```java
+public interface SsoService {
+  //
+  AccessToken getAccessToken(String token, String clientId);
+
+  String logoutAllClients(String clientId, String userName);
+}
+```
+앞에서 정의한 서비스 인터페이스를 구현한 클래스는 아래와 같습니다.
+```java
+@Service("ssoService")
+public class SsoServiceImpl implements SsoService {
+  //
+  private static final Logger log = LoggerFactory.getLogger(SsoServiceImpl.class);
+
+  @Autowired
+  private AccessTokenRepository accessTokenRepository;
+
+  @Autowired
+  private ClientRepository clientRepository;
+
+  @Override
+  public AccessToken getAccessToken(String token, String clientId) {
+    //
+    String tokenId = extractTokenId(token);
+
+    return accessTokenRepository.findByTokenIdAndClientId(tokenId, clientId);
+  }
+
+  private String extractTokenId(String value) {
+    //
+    if (value == null) {
+      return null;
+    }
+
+    try {
+      MessageDigest digest = MessageDigest.getInstance("MD5");
+
+      byte[] bytes = digest.digest(value.getBytes("UTF-8"));
+      return String.format("%032x", new BigInteger(1, bytes));
+    }
+    catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException("MD5 algorithm not available.  Fatal (should be in the JDK).");
+    }
+    catch (UnsupportedEncodingException e) {
+      throw new IllegalStateException("UTF-8 encoding not available.  Fatal (should be in the JDK).");
+    }
+  }
+
+  @Override
+  @Transactional
+  public String logoutAllClients(String clientId, String userName) {
+    //
+    requestLogoutToAllClients(userName);
+
+    removeAccessTokens(userName);
+
+    Client client = clientRepository.findOne(clientId);
+
+    return client.getBaseUri();
+  }
+
+  private void requestLogoutToAllClients(String userName) {
+    //
+    List<AccessToken> tokens = accessTokenRepository.findByUserName(userName);
+
+    for (AccessToken token : tokens) {
+      requestLogoutToClient(token);
+    }
+  }
+
+  private void requestLogoutToClient(AccessToken token) {
+    //
+    Client client = clientRepository.findOne(token.getClientId());
+
+    String logoutUri = client.getLogoutUri();
+    String authorizationHeader = null;
+
+    Map<String, String> paramMap = new HashMap<>();
+    paramMap.put("tokenId", token.getTokenId());
+    paramMap.put("userName", token.getUserName());
+
+    HttpPost post = buildHttpPost(logoutUri, paramMap, authorizationHeader);
+    executePostAndParseResult(post, Object.class);
+  }
+}
+```
+접근 토큰을 조회하는 getAccessToken() 메소드는 아래 작업들을 처리하도록 구현하였습니다.
+1. 인자로 받은 접근 토큰 값을 MD5 해쉬 값으로 변환합니다.
+2. 변환된 값과 클라이언트 아이디 인자로 AccessTokenRepository 객체의 findByTokenIdClientId() 메소드를 호출하여 데이터베이스에 저장되어 있는 AccessToken 객체를 조회합니다.
+3. 조회한 AccessToken 객체를 리턴합니다.
+
+SSO로 로그인한 사용자의 로그아웃을 처리하는 logoutAllClients() 메소드는 아래 작업들을 처리합니다.
+1. AccessTokenRepository 객체의 findByUserName() 메소드를 사용해서 사용자 이름으로 발급된 AccessToken 객체들을 조회합니다.
+2. 조회한 AccessToken 객체의 클라이언트 아이디로 ClientRepository의 findOne() 메소드를 호출하여 Client객체를 조회합니다.
+3. Client의 logoutUri로 토큰 아이디와 사용자 이름을 포함한 Http Post요청을 전송합니다.
+4. AccessTokenRepository 객체의 deleteByUserName() 메소드를 호출하여  저장된 접근 토큰들을 삭제합니다.
+
+### 2.1.11 확장한 Endpoint를 위한 웹 컨트롤러 클래스
+사용자 정보조회, 로그아웃 Endpoint를 위한 웹 컨트롤러 클래스는 아래와 같습니다.
+```java
+@Controller
+public class SsoController {
+  //
+  @Autowired
+  private SsoService ssoService;
+
+  @RequestMapping(value="/userInfo", method=RequestMethod.POST)
+  @ResponseBody
+  public UserInfoResponse userInfo(@RequestParam(name="token") String token,
+      @RequestParam(name="clientId") String clientId) {
+    //
+    AccessToken accessToken = ssoService.getAccessToken(token, clientId);
+
+    UserInfoResponse response = new UserInfoResponse();
+    if (accessToken == null) {
+      //
+      response.setResult(false);
+      response.setMessage("사용자 정보를 조회할 수 없습니다.");
+    }
+    else {
+      //
+      response.setUserName(accessToken.getUserName());
+    }
+
+    return response;
+  }
+
+  @RequestMapping(value="/userLogout", method=RequestMethod.GET)
+  public String userLogout(@RequestParam(name="clientId") String clientId,
+      HttpServletRequest request) {
+    //
+    String userName = request.getRemoteUser();
+    String baseUri = ssoService.logoutAllClients(clientId, userName);
+
+    request.getSession().invalidate();
+
+    return "redirect:" + baseUri;
+  }
+}
+```
+접근 토큰을 발급받은 클라이언트의 사용자 정보 조회를 처리하는 userInfo() 메소드는 SsoService의 getAccessToken()메소드를 호출하여 AccessToken객체를 조회한 후 그 결과를 UserInfoResponse 객체에 설정하여 리턴합니다. <br />
+
+
+
+
 
 
 
